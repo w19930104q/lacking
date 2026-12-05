@@ -91,6 +91,8 @@ If the child already has a parent, `AttachChild` first detaches it. Attaching a 
 
 The `preserveWorldTransform` argument controls what happens to the node's world-space placement. When `true`, the node's local transformation is adjusted so its absolute (world) position, rotation, and scale are unchanged by the reparenting; when `false`, the local transformation is kept and the node moves along with its new parent.
 
+A preserved reparent also records the preserved world pose as the interpolation baseline for the moved subtree. This prevents a rapid sequence of socket changes from rendering the weapon or prop at an older baseline (possibly the world origin) before following the new parent. The next `Scene.AdvanceStep` resumes the normal fixed-step interpolation.
+
 ### Querying Structure
 
 ```go
@@ -234,6 +236,8 @@ scene.AdvanceStep()
 ```
 
 During rendering, `InterpolatedAbsoluteMatrix` blends between the previous and current pose by a fraction in the range `[0, 1]`, where `0` yields the previous matrix and `1` the current one. Translation and scale are interpolated linearly and rotation spherically.
+
+Structural operations that preserve the world transform (`AttachChild`, `Detach`, and `SetIndependent` with `preserveWorldTransform: true`) align the moved subtree's previous pose with the preserved current pose. This makes repeated attachment-point changes visually continuous without changing the node's local coordinate convention.
 
 ```go
 world := nodes.InterpolatedAbsoluteMatrix(id, fraction)

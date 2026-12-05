@@ -351,6 +351,10 @@ func (v NodeView) Detach(id NodeID, preserveWorldTransform bool) {
 
 	if preserveWorldTransform {
 		v.reconstructLocalTransform(node) // restore local transform
+		// The structural change must not leave the renderer blending from
+		// the pre-detachment interpolation baseline. The preserved world pose
+		// becomes the new baseline for the moved subtree.
+		v.snapNode(node, true)
 	} else {
 		v.markDirty(node)
 	}
@@ -367,6 +371,11 @@ func (v NodeView) Detach(id NodeID, preserveWorldTransform bool) {
 // If preserveWorldTransform is true, the child's local transformation is
 // adjusted so that its position, rotation, and scale in world space are
 // unchanged by the reparenting.
+//
+// The preserved world pose is also recorded as the interpolation baseline for
+// the child's subtree. This keeps the visible pose continuous through rapid
+// consecutive reparenting instead of blending from an older baseline, which
+// can appear as a jump back to the world origin.
 func (v NodeView) AttachChild(parentID, childID NodeID, preserveWorldTransform bool) {
 	parentIndex, parent := v.resolve(parentID, true)
 	childIndex, child := v.resolve(childID, true)
@@ -387,6 +396,7 @@ func (v NodeView) AttachChild(parentID, childID NodeID, preserveWorldTransform b
 
 	if preserveWorldTransform {
 		v.reconstructLocalTransform(child)
+		v.snapNode(child, true)
 	} else {
 		v.markDirty(child)
 	}
@@ -863,6 +873,7 @@ func (v NodeView) changeNodeIndependent(node *nodeState, independent, preserveWo
 			v.refreshAbsoluteMatrix(parent) // needed for reconstruction
 		}
 		v.reconstructLocalTransform(node) // restore local transform
+		v.snapNode(node, true)
 	} else {
 		v.markDirty(node)
 	}
