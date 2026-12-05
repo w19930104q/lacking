@@ -51,6 +51,13 @@ type BloomStage struct {
 	pongFramebuffer render.Framebuffer
 	pongTexture     render.Texture
 
+	pendingFramebufferWidth  uint32
+	pendingFramebufferHeight uint32
+	pendingPingFramebuffer   render.Framebuffer
+	pendingPingTexture       render.Texture
+	pendingPongFramebuffer   render.Framebuffer
+	pendingPongTexture       render.Texture
+
 	downsampleProgram  render.Program
 	downsamplePipeline render.Pipeline
 	downsampleSampler  render.Sampler
@@ -74,6 +81,9 @@ func (s *BloomStage) SetIterations(iterations int) {
 
 // BloomTexture returns the texture that contains the bloom overlay.
 func (s *BloomStage) BloomTexture() render.Texture {
+	if s.pendingPingTexture != nil {
+		return s.pendingPingTexture
+	}
 	return s.pingTexture
 }
 
@@ -143,23 +153,85 @@ func (s *BloomStage) Allocate() {
 
 func (s *BloomStage) Release() {
 	defer s.releaseTextures()
+	defer s.releasePendingTextures()
 
-	defer s.downsampleProgram.Release()
-	defer s.downsamplePipeline.Release()
-	defer s.downsampleSampler.Release()
-
-	defer s.blurProgram.Release()
-	defer s.blurPipeline.Release()
-	defer s.blurSampler.Release()
+	releaseResource(s.downsampleProgram)
+	releaseResource(s.downsamplePipeline)
+	releaseResource(s.downsampleSampler)
+	releaseResource(s.blurProgram)
+	releaseResource(s.blurPipeline)
+	releaseResource(s.blurSampler)
 }
 
 func (s *BloomStage) PreRender(width, height uint32) {
+	// Resize candidates are prepared and committed by the renderer.
+}
+
+func (s *BloomStage) PrepareResize(width, height uint32) error {
 	targetWidth := max(1, width/2)
 	targetHeight := max(1, height/2)
-	if s.framebufferWidth != targetWidth || s.framebufferHeight != targetHeight {
-		s.releaseTextures()
-		s.allocateTextures(targetWidth, targetHeight)
+	if s.framebufferWidth == targetWidth && s.framebufferHeight == targetHeight &&
+		s.pendingPingTexture == nil && s.pendingPongTexture == nil {
+		return nil
 	}
+
+	pingTexture := s.createBloomTexture("Bloom Ping Texture", targetWidth, targetHeight)
+	if pingTexture == nil {
+		return errResourceAllocationFailed
+	}
+	pingFramebuffer := s.createBloomFramebuffer("Bloom Ping Framebuffer", pingTexture)
+	if pingFramebuffer == nil {
+		releaseResource(pingTexture)
+		return errResourceAllocationFailed
+	}
+	pongTexture := s.createBloomTexture("Bloom Pong Texture", targetWidth, targetHeight)
+	if pongTexture == nil {
+		releaseResource(pingFramebuffer)
+		releaseResource(pingTexture)
+		return errResourceAllocationFailed
+	}
+	pongFramebuffer := s.createBloomFramebuffer("Bloom Pong Framebuffer", pongTexture)
+	if pongFramebuffer == nil {
+		releaseResource(pongTexture)
+		releaseResource(pingFramebuffer)
+		releaseResource(pingTexture)
+		return errResourceAllocationFailed
+	}
+
+	s.releasePendingTextures()
+	s.pendingFramebufferWidth = targetWidth
+	s.pendingFramebufferHeight = targetHeight
+	s.pendingPingFramebuffer = pingFramebuffer
+	s.pendingPingTexture = pingTexture
+	s.pendingPongFramebuffer = pongFramebuffer
+	s.pendingPongTexture = pongTexture
+	return nil
+}
+
+func (s *BloomStage) CommitResize() {
+	if s.pendingPingFramebuffer == nil || s.pendingPongFramebuffer == nil {
+		return
+	}
+	releaseResource(s.pingFramebuffer)
+	releaseResource(s.pingTexture)
+	releaseResource(s.pongFramebuffer)
+	releaseResource(s.pongTexture)
+
+	s.framebufferWidth = s.pendingFramebufferWidth
+	s.framebufferHeight = s.pendingFramebufferHeight
+	s.pingFramebuffer = s.pendingPingFramebuffer
+	s.pingTexture = s.pendingPingTexture
+	s.pongFramebuffer = s.pendingPongFramebuffer
+	s.pongTexture = s.pendingPongTexture
+
+	s.pendingPingFramebuffer = nil
+	s.pendingPingTexture = nil
+	s.pendingPongFramebuffer = nil
+	s.pendingPongTexture = nil
+}
+
+func (s *BloomStage) AbortResize() {
+	s.releasePendingTextures()
 }
 
 func (s *BloomStage) Render(ctx StageContext) {
@@ -239,27 +311,34 @@ func (s *BloomStage) allocateTextures(width, height uint32) {
 	s.framebufferWidth = width
 	s.framebufferHeight = height
 
-	s.pingTexture = s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
-		Label:           "Bloom Ping Texture",
-		GenerateMipmaps: false,
-		GammaCorrection: false,
-		Format:          render.DataFormatRGBA16F,
-		MipmapLayers: []render.Mipmap2DLayer{
-			{
-				Width:  width,
-				Height: height,
-			},
-		},
-	})
-	s.pingFramebuffer = s.api.CreateFramebuffer(render.FramebufferInfo{
-		Label: "Bloom Ping Framebuffer",
-		ColorAttachments: [4]opt.T[render.TextureAttachment]{
-			opt.V(render.PlainTextureAttachment(s.pingTexture)),
-		},
-	})
+	s.pingTexture = s.createBloomTexture("Bloom Ping Texture", width, height)
+	if s.pingTexture == nil {
+		panic(errResourceAllocationFailed)
+	}
+	s.pingFramebuffer = s.createBloomFramebuffer("Bloom Ping Framebuffer", s.pingTexture)
+	if s.pingFramebuffer == nil {
+		releaseResource(s.pingTexture)
+		panic(errResourceAllocationFailed)
+	}
 
-	s.pongTexture = s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
-		Label:           "Bloom Pong Texture",
+	s.pongTexture = s.createBloomTexture("Bloom Pong Texture", width, height)
+	if s.pongTexture == nil {
+		releaseResource(s.pingFramebuffer)
+		releaseResource(s.pingTexture)
+		panic(errResourceAllocationFailed)
+	}
+	s.pongFramebuffer = s.createBloomFramebuffer("Bloom Pong Framebuffer", s.pongTexture)
+	if s.pongFramebuffer == nil {
+		releaseResource(s.pongTexture)
+		releaseResource(s.pingFramebuffer)
+		releaseResource(s.pingTexture)
+		panic(errResourceAllocationFailed)
+	}
+}
+
+func (s *BloomStage) createBloomTexture(label string, width, height uint32) render.Texture {
+	return s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
+		Label:           label,
 		GenerateMipmaps: false,
 		GammaCorrection: false,
 		Format:          render.DataFormatRGBA16F,
@@ -270,18 +349,35 @@ func (s *BloomStage) allocateTextures(width, height uint32) {
 			},
 		},
 	})
-	s.pongFramebuffer = s.api.CreateFramebuffer(render.FramebufferInfo{
-		Label: "Bloom Pong Framebuffer",
+}
+
+func (s *BloomStage) createBloomFramebuffer(label string, texture render.Texture) render.Framebuffer {
+	return s.api.CreateFramebuffer(render.FramebufferInfo{
+		Label: label,
 		ColorAttachments: [4]opt.T[render.TextureAttachment]{
-			opt.V(render.PlainTextureAttachment(s.pongTexture)),
+			opt.V(render.PlainTextureAttachment(texture)),
 		},
 	})
 }
 
 func (s *BloomStage) releaseTextures() {
-	defer s.pingFramebuffer.Release()
-	defer s.pingTexture.Release()
+	releaseResource(s.pingFramebuffer)
+	releaseResource(s.pingTexture)
+	releaseResource(s.pongFramebuffer)
+	releaseResource(s.pongTexture)
+	s.pingFramebuffer = nil
+	s.pingTexture = nil
+	s.pongFramebuffer = nil
+	s.pongTexture = nil
+}
 
-	defer s.pongFramebuffer.Release()
-	defer s.pongTexture.Release()
+func (s *BloomStage) releasePendingTextures() {
+	releaseResource(s.pendingPingFramebuffer)
+	releaseResource(s.pendingPingTexture)
+	releaseResource(s.pendingPongFramebuffer)
+	releaseResource(s.pendingPongTexture)
+	s.pendingPingFramebuffer = nil
+	s.pendingPingTexture = nil
+	s.pendingPongFramebuffer = nil
+	s.pendingPongTexture = nil
 }

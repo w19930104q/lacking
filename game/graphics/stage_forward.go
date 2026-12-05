@@ -44,6 +44,10 @@ type ForwardStage struct {
 	depthTexture render.Texture
 	framebuffer  render.Framebuffer
 
+	pendingHDRTexture   render.Texture
+	pendingDepthTexture render.Texture
+	pendingFramebuffer  render.Framebuffer
+
 	debugVertexData         []byte
 	debugVertexBuffer       render.Buffer
 	debugVertexBufferOffset uint32
@@ -59,16 +63,51 @@ func (s *ForwardStage) Allocate() {
 
 func (s *ForwardStage) Release() {
 	defer s.releaseFramebuffer()
+	defer s.releasePendingFramebuffer()
 	defer s.releaseDebug()
 }
 
 func (s *ForwardStage) PreRender(width, height uint32) {
+	// Framebuffer candidates are prepared and committed by the renderer.
+}
+
+func (s *ForwardStage) PrepareResize(width, height uint32) error {
 	hdrTexture := s.input.HDRTexture()
 	depthTexture := s.input.DepthTexture()
-	if hdrTexture != s.hdrTexture || depthTexture != s.depthTexture {
-		s.releaseFramebuffer()
-		s.allocateFramebuffer()
+	if hdrTexture == s.hdrTexture && depthTexture == s.depthTexture &&
+		s.pendingFramebuffer == nil {
+		return nil
 	}
+	framebuffer := s.api.CreateFramebuffer(render.FramebufferInfo{
+		Label: "Forward Framebuffer",
+		ColorAttachments: [4]opt.T[render.TextureAttachment]{
+			opt.V(render.PlainTextureAttachment(hdrTexture)),
+		},
+		DepthAttachment: opt.V(render.PlainTextureAttachment(depthTexture)),
+	})
+	if framebuffer == nil {
+		return errResourceAllocationFailed
+	}
+	releaseResource(s.pendingFramebuffer)
+	s.pendingHDRTexture = hdrTexture
+	s.pendingDepthTexture = depthTexture
+	s.pendingFramebuffer = framebuffer
+	return nil
+}
+
+func (s *ForwardStage) CommitResize() {
+	if s.pendingFramebuffer == nil {
+		return
+	}
+	releaseResource(s.framebuffer)
+	s.hdrTexture = s.pendingHDRTexture
+	s.depthTexture = s.pendingDepthTexture
+	s.framebuffer = s.pendingFramebuffer
+	s.releasePendingFramebuffer()
+}
+
+func (s *ForwardStage) AbortResize() {
+	s.releasePendingFramebuffer()
 }
 
 func (s *ForwardStage) Render(ctx StageContext) {
@@ -106,17 +145,29 @@ func (s *ForwardStage) allocateFramebuffer() {
 	s.hdrTexture = s.input.HDRTexture()
 	s.depthTexture = s.input.DepthTexture()
 
-	s.framebuffer = s.api.CreateFramebuffer(render.FramebufferInfo{
+	framebuffer := s.api.CreateFramebuffer(render.FramebufferInfo{
 		Label: "Forward Framebuffer",
 		ColorAttachments: [4]opt.T[render.TextureAttachment]{
 			opt.V(render.PlainTextureAttachment(s.hdrTexture)),
 		},
 		DepthAttachment: opt.V(render.PlainTextureAttachment(s.depthTexture)),
 	})
+	if framebuffer == nil {
+		panic(errResourceAllocationFailed)
+	}
+	s.framebuffer = framebuffer
 }
 
 func (s *ForwardStage) releaseFramebuffer() {
-	defer s.framebuffer.Release()
+	releaseResource(s.framebuffer)
+	s.framebuffer = nil
+}
+
+func (s *ForwardStage) releasePendingFramebuffer() {
+	releaseResource(s.pendingFramebuffer)
+	s.pendingFramebuffer = nil
+	s.pendingHDRTexture = nil
+	s.pendingDepthTexture = nil
 }
 
 func (s *ForwardStage) allocateDebug() {

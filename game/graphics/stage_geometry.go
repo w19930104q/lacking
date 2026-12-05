@@ -34,6 +34,11 @@ type GeometryStage struct {
 	normalRoughnessTexture render.Texture
 	depthTexture           render.Texture
 	framebuffer            render.Framebuffer
+
+	pendingAlbedoMetallicTexture  render.Texture
+	pendingNormalRoughnessTexture render.Texture
+	pendingDepthTexture           render.Texture
+	pendingFramebuffer            render.Framebuffer
 }
 
 func (s *GeometryStage) Allocate() {
@@ -42,16 +47,56 @@ func (s *GeometryStage) Allocate() {
 
 func (s *GeometryStage) Release() {
 	defer s.releaseFramebuffer()
+	defer s.releasePendingFramebuffer()
 }
 
 func (s *GeometryStage) PreRender(width, height uint32) {
+	// Framebuffer candidates are prepared and committed by the renderer.
+}
+
+func (s *GeometryStage) PrepareResize(width, height uint32) error {
 	albedoMetallicTexture := s.input.AlbedoMetallicTexture()
 	normalRoughnessTexture := s.input.NormalRoughnessTexture()
 	depthTexture := s.input.DepthTexture()
-	if albedoMetallicTexture != s.albedoMetallicTexture || normalRoughnessTexture != s.normalRoughnessTexture || depthTexture != s.depthTexture {
-		s.releaseFramebuffer()
-		s.allocateFramebuffer()
+	if albedoMetallicTexture == s.albedoMetallicTexture &&
+		normalRoughnessTexture == s.normalRoughnessTexture &&
+		depthTexture == s.depthTexture &&
+		s.pendingFramebuffer == nil {
+		return nil
 	}
+	framebuffer := s.api.CreateFramebuffer(render.FramebufferInfo{
+		Label: "Geometry Framebuffer",
+		ColorAttachments: [4]opt.T[render.TextureAttachment]{
+			opt.V(render.PlainTextureAttachment(albedoMetallicTexture)),
+			opt.V(render.PlainTextureAttachment(normalRoughnessTexture)),
+		},
+		DepthAttachment: opt.V(render.PlainTextureAttachment(depthTexture)),
+	})
+	if framebuffer == nil {
+		return errResourceAllocationFailed
+	}
+	releaseResource(s.pendingFramebuffer)
+	s.pendingAlbedoMetallicTexture = albedoMetallicTexture
+	s.pendingNormalRoughnessTexture = normalRoughnessTexture
+	s.pendingDepthTexture = depthTexture
+	s.pendingFramebuffer = framebuffer
+	return nil
+}
+
+func (s *GeometryStage) CommitResize() {
+	if s.pendingFramebuffer == nil {
+		return
+	}
+	releaseResource(s.framebuffer)
+	s.albedoMetallicTexture = s.pendingAlbedoMetallicTexture
+	s.normalRoughnessTexture = s.pendingNormalRoughnessTexture
+	s.depthTexture = s.pendingDepthTexture
+	s.framebuffer = s.pendingFramebuffer
+	s.releasePendingFramebuffer()
+}
+
+func (s *GeometryStage) AbortResize() {
+	s.releasePendingFramebuffer()
 }
 
 func (s *GeometryStage) Render(ctx StageContext) {
@@ -108,7 +153,7 @@ func (s *GeometryStage) allocateFramebuffer() {
 	s.normalRoughnessTexture = s.input.NormalRoughnessTexture()
 	s.depthTexture = s.input.DepthTexture()
 
-	s.framebuffer = s.api.CreateFramebuffer(render.FramebufferInfo{
+	framebuffer := s.api.CreateFramebuffer(render.FramebufferInfo{
 		Label: "Geometry Framebuffer",
 		ColorAttachments: [4]opt.T[render.TextureAttachment]{
 			opt.V(render.PlainTextureAttachment(s.albedoMetallicTexture)),
@@ -116,8 +161,21 @@ func (s *GeometryStage) allocateFramebuffer() {
 		},
 		DepthAttachment: opt.V(render.PlainTextureAttachment(s.depthTexture)),
 	})
+	if framebuffer == nil {
+		panic(errResourceAllocationFailed)
+	}
+	s.framebuffer = framebuffer
 }
 
 func (s *GeometryStage) releaseFramebuffer() {
-	defer s.framebuffer.Release()
+	releaseResource(s.framebuffer)
+	s.framebuffer = nil
+}
+
+func (s *GeometryStage) releasePendingFramebuffer() {
+	releaseResource(s.pendingFramebuffer)
+	s.pendingFramebuffer = nil
+	s.pendingAlbedoMetallicTexture = nil
+	s.pendingNormalRoughnessTexture = nil
+	s.pendingDepthTexture = nil
 }

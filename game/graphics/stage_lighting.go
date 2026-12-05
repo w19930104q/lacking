@@ -39,6 +39,9 @@ type LightingStage struct {
 	hdrTexture  render.Texture
 	framebuffer render.Framebuffer
 
+	pendingHDRTexture  render.Texture
+	pendingFramebuffer render.Framebuffer
+
 	noShadowTexture render.Texture
 
 	ambientLightProgram  render.Program
@@ -61,15 +64,46 @@ func (s *LightingStage) Allocate() {
 
 func (s *LightingStage) Release() {
 	defer s.releaseFramebuffer()
+	defer s.releasePendingFramebuffer()
 	defer s.releasePipelines()
 }
 
 func (s *LightingStage) PreRender(width, height uint32) {
+	// Framebuffer candidates are prepared and committed by the renderer.
+}
+
+func (s *LightingStage) PrepareResize(width, height uint32) error {
 	hdrTexture := s.input.HDRTexture()
-	if hdrTexture != s.hdrTexture {
-		s.releaseFramebuffer()
-		s.allocateFramebuffer()
+	if hdrTexture == s.hdrTexture && s.pendingFramebuffer == nil {
+		return nil
 	}
+	framebuffer := s.api.CreateFramebuffer(render.FramebufferInfo{
+		Label: "Lighting Framebuffer",
+		ColorAttachments: [4]opt.T[render.TextureAttachment]{
+			opt.V(render.PlainTextureAttachment(hdrTexture)),
+		},
+	})
+	if framebuffer == nil {
+		return errResourceAllocationFailed
+	}
+	releaseResource(s.pendingFramebuffer)
+	s.pendingHDRTexture = hdrTexture
+	s.pendingFramebuffer = framebuffer
+	return nil
+}
+
+func (s *LightingStage) CommitResize() {
+	if s.pendingFramebuffer == nil {
+		return
+	}
+	releaseResource(s.framebuffer)
+	s.hdrTexture = s.pendingHDRTexture
+	s.framebuffer = s.pendingFramebuffer
+	s.releasePendingFramebuffer()
+}
+
+func (s *LightingStage) AbortResize() {
+	s.releasePendingFramebuffer()
 }
 
 func (s *LightingStage) Render(ctx StageContext) {
@@ -126,16 +160,27 @@ func (s *LightingStage) PostRender() {
 func (s *LightingStage) allocateFramebuffer() {
 	s.hdrTexture = s.input.HDRTexture()
 
-	s.framebuffer = s.api.CreateFramebuffer(render.FramebufferInfo{
+	framebuffer := s.api.CreateFramebuffer(render.FramebufferInfo{
 		Label: "Lighting Framebuffer",
 		ColorAttachments: [4]opt.T[render.TextureAttachment]{
 			opt.V(render.PlainTextureAttachment(s.hdrTexture)),
 		},
 	})
+	if framebuffer == nil {
+		panic(errResourceAllocationFailed)
+	}
+	s.framebuffer = framebuffer
 }
 
 func (s *LightingStage) releaseFramebuffer() {
-	defer s.framebuffer.Release()
+	releaseResource(s.framebuffer)
+	s.framebuffer = nil
+}
+
+func (s *LightingStage) releasePendingFramebuffer() {
+	releaseResource(s.pendingFramebuffer)
+	s.pendingFramebuffer = nil
+	s.pendingHDRTexture = nil
 }
 
 func (s *LightingStage) allocatePipelines() {

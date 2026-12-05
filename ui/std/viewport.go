@@ -40,6 +40,7 @@ type viewportComponent struct {
 	fbResizeBlocked bool
 	fbDesiredWidth  uint32
 	fbDesiredHeight uint32
+	pendingRendered bool
 
 	onKeyboardEvent func(element *ui.Element, event ui.KeyboardEvent) bool
 	onMouseEvent    func(element *ui.Element, event ui.MouseEvent) bool
@@ -102,10 +103,15 @@ func (c *viewportComponent) OnRender(element *ui.Element, canvas *ui.Canvas) {
 	c.fbDesiredWidth = uint32(size.Width)
 	c.fbDesiredHeight = uint32(size.Height)
 
-	if c.fbDesiredWidth != c.surface.fbWidth || c.fbDesiredHeight != c.surface.fbHeight {
+	if c.fbDesiredWidth != 0 && c.fbDesiredHeight != 0 &&
+		(c.fbDesiredWidth != c.surface.fbWidth || c.fbDesiredHeight != c.surface.fbHeight) &&
+		!c.surface.hasPendingFramebuffer() {
 		if !c.fbResizeBlocked {
-			c.surface.releaseFramebuffer()
-			c.surface.createFramebuffer(c.fbDesiredWidth, c.fbDesiredHeight)
+			if !c.surface.prepareFramebuffer(c.fbDesiredWidth, c.fbDesiredHeight) {
+				co.After(c.Scope(), time.Second, func() {
+					element.Invalidate()
+				})
+			}
 			c.fbResizeBlocked = true
 
 			co.After(c.Scope(), time.Second, func() {
@@ -118,11 +124,21 @@ func (c *viewportComponent) OnRender(element *ui.Element, canvas *ui.Canvas) {
 	drawBounds := canvas.DrawBounds(element, false)
 
 	if c.surface.onRender != nil {
+		if c.pendingRendered {
+			c.surface.commitFramebuffer()
+			c.pendingRendered = false
+		}
+
 		canvas.DrawSurface(
 			&c.surface,
 			drawBounds.Position,
 			drawBounds.Size,
 		)
+
+		if c.surface.hasPendingFramebuffer() && !c.pendingRendered {
+			c.surface.renderPending()
+			c.pendingRendered = true
+		}
 	} else {
 		canvas.Reset()
 		canvas.Rectangle(
@@ -148,6 +164,11 @@ type viewportSurface struct {
 	fbWidth  uint32
 	fbHeight uint32
 
+	pendingColorTexture render.Texture
+	pendingFramebuffer  render.Framebuffer
+	pendingWidth        uint32
+	pendingHeight       uint32
+
 	onRender func(framebuffer render.Framebuffer, size ui.Size)
 }
 
@@ -157,10 +178,13 @@ func (c *viewportSurface) Render() (render.Texture, ui.Size) {
 	return c.colorTexture, fbSize
 }
 
+func (c *viewportSurface) renderPending() {
+	fbSize := ui.NewSize(int(c.pendingWidth), int(c.pendingHeight))
+	c.onRender(c.pendingFramebuffer, fbSize)
+}
+
 func (c *viewportSurface) createFramebuffer(width, height uint32) {
-	c.fbWidth = width
-	c.fbHeight = height
-	c.colorTexture = c.api.CreateColorTexture2D(render.ColorTexture2DInfo{
+	colorTexture := c.api.CreateColorTexture2D(render.ColorTexture2DInfo{
 		Label:           "Viewport Color Texture",
 		GenerateMipmaps: false,
 		GammaCorrection: false,
@@ -172,11 +196,77 @@ func (c *viewportSurface) createFramebuffer(width, height uint32) {
 			},
 		},
 	})
-	c.framebuffer = c.api.CreateFramebuffer(render.FramebufferInfo{
+	if colorTexture == nil {
+		panic("failed to allocate viewport color texture")
+	}
+	framebuffer := c.api.CreateFramebuffer(render.FramebufferInfo{
 		ColorAttachments: [4]opt.T[render.TextureAttachment]{
-			opt.V(render.PlainTextureAttachment(c.colorTexture)),
+			opt.V(render.PlainTextureAttachment(colorTexture)),
 		},
 	})
+	if framebuffer == nil {
+		colorTexture.Release()
+		panic("failed to allocate viewport framebuffer")
+	}
+	c.fbWidth = width
+	c.fbHeight = height
+	c.colorTexture = colorTexture
+	c.framebuffer = framebuffer
+}
+
+func (c *viewportSurface) prepareFramebuffer(width, height uint32) bool {
+	colorTexture := c.api.CreateColorTexture2D(render.ColorTexture2DInfo{
+		Label:           "Viewport Color Texture",
+		GenerateMipmaps: false,
+		GammaCorrection: false,
+		Format:          render.DataFormatRGBA8,
+		MipmapLayers: []render.Mipmap2DLayer{
+			{
+				Width:  width,
+				Height: height,
+			},
+		},
+	})
+	if colorTexture == nil {
+		return false
+	}
+	framebuffer := c.api.CreateFramebuffer(render.FramebufferInfo{
+		ColorAttachments: [4]opt.T[render.TextureAttachment]{
+			opt.V(render.PlainTextureAttachment(colorTexture)),
+		},
+	})
+	if framebuffer == nil {
+		colorTexture.Release()
+		return false
+	}
+	c.releasePendingFramebuffer()
+	c.pendingColorTexture = colorTexture
+	c.pendingFramebuffer = framebuffer
+	c.pendingWidth = width
+	c.pendingHeight = height
+	return true
+}
+
+func (c *viewportSurface) commitFramebuffer() {
+	if c.pendingFramebuffer == nil {
+		return
+	}
+	if c.framebuffer != nil {
+		c.framebuffer.Release()
+	}
+	if c.colorTexture != nil {
+		c.colorTexture.Release()
+	}
+	c.colorTexture = c.pendingColorTexture
+	c.framebuffer = c.pendingFramebuffer
+	c.fbWidth = c.pendingWidth
+	c.fbHeight = c.pendingHeight
+	c.pendingColorTexture = nil
+	c.pendingFramebuffer = nil
+}
+
+func (c *viewportSurface) hasPendingFramebuffer() bool {
+	return c.pendingFramebuffer != nil
 }
 
 func (c *viewportSurface) releaseFramebuffer() {
@@ -187,5 +277,17 @@ func (c *viewportSurface) releaseFramebuffer() {
 	if c.colorTexture != nil {
 		c.colorTexture.Release()
 		c.colorTexture = nil
+	}
+	c.releasePendingFramebuffer()
+}
+
+func (c *viewportSurface) releasePendingFramebuffer() {
+	if c.pendingFramebuffer != nil {
+		c.pendingFramebuffer.Release()
+		c.pendingFramebuffer = nil
+	}
+	if c.pendingColorTexture != nil {
+		c.pendingColorTexture.Release()
+		c.pendingColorTexture = nil
 	}
 }

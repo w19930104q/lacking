@@ -128,6 +128,27 @@ func (r *sceneRenderer) Render(framebuffer render.Framebuffer, viewport Viewport
 		return
 	}
 
+	for _, stage := range r.stages {
+		if resizable, ok := stage.(resizableStage); ok {
+			if err := resizable.PrepareResize(viewport.Width, viewport.Height); err != nil {
+				for _, preparedStage := range r.stages {
+					if resizable, ok := preparedStage.(resizableStage); ok {
+						resizable.AbortResize()
+					}
+				}
+				logger.Error("Failed to prepare render resources; retaining previous frame resources",
+					slog.String("error", err.Error()),
+				)
+				return
+			}
+		}
+	}
+	for _, stage := range r.stages {
+		if resizable, ok := stage.(resizableStage); ok {
+			resizable.CommitResize()
+		}
+	}
+
 	commandBuffer := r.stageData.CommandBuffer()
 	uniformBuffer := r.stageData.UniformBuffer()
 	uniformBuffer.Reset()

@@ -17,11 +17,17 @@ type DepthSourceStage struct {
 	framebufferWidth  uint32
 	framebufferHeight uint32
 
-	depthTexture render.Texture
+	depthTexture  render.Texture
+	pendingWidth  uint32
+	pendingHeight uint32
+	pendingDepth  render.Texture
 }
 
 // DepthTexture returns the texture that contains the depth information.
 func (s *DepthSourceStage) DepthTexture() render.Texture {
+	if s.pendingDepth != nil {
+		return s.pendingDepth
+	}
 	return s.depthTexture
 }
 
@@ -33,15 +39,46 @@ func (s *DepthSourceStage) Allocate() {
 
 func (s *DepthSourceStage) Release() {
 	defer s.releaseTextures()
+	defer releaseResource(s.pendingDepth)
 }
 
 func (s *DepthSourceStage) PreRender(width, height uint32) {
-	if s.framebufferWidth != width || s.framebufferHeight != height {
-		s.framebufferWidth = width
-		s.framebufferHeight = height
-		s.releaseTextures()
-		s.allocateTextures()
+	// Resize candidates are prepared and committed by the renderer.
+}
+
+func (s *DepthSourceStage) PrepareResize(width, height uint32) error {
+	if s.framebufferWidth == width && s.framebufferHeight == height && s.pendingDepth == nil {
+		return nil
 	}
+	texture := s.api.CreateDepthTexture2D(render.DepthTexture2DInfo{
+		Label:  "Depth Source Texture",
+		Width:  width,
+		Height: height,
+	})
+	if texture == nil {
+		return errResourceAllocationFailed
+	}
+	releaseResource(s.pendingDepth)
+	s.pendingWidth = width
+	s.pendingHeight = height
+	s.pendingDepth = texture
+	return nil
+}
+
+func (s *DepthSourceStage) CommitResize() {
+	if s.pendingDepth == nil {
+		return
+	}
+	releaseResource(s.depthTexture)
+	s.depthTexture = s.pendingDepth
+	s.framebufferWidth = s.pendingWidth
+	s.framebufferHeight = s.pendingHeight
+	s.pendingDepth = nil
+}
+
+func (s *DepthSourceStage) AbortResize() {
+	releaseResource(s.pendingDepth)
+	s.pendingDepth = nil
 }
 
 func (s *DepthSourceStage) Render(ctx StageContext) {
@@ -53,13 +90,18 @@ func (s *DepthSourceStage) PostRender() {
 }
 
 func (s *DepthSourceStage) allocateTextures() {
-	s.depthTexture = s.api.CreateDepthTexture2D(render.DepthTexture2DInfo{
+	texture := s.api.CreateDepthTexture2D(render.DepthTexture2DInfo{
 		Label:  "Depth Source Texture",
 		Width:  s.framebufferWidth,
 		Height: s.framebufferHeight,
 	})
+	if texture == nil {
+		panic(errResourceAllocationFailed)
+	}
+	s.depthTexture = texture
 }
 
 func (s *DepthSourceStage) releaseTextures() {
-	defer s.depthTexture.Release()
+	releaseResource(s.depthTexture)
+	s.depthTexture = nil
 }

@@ -20,17 +20,27 @@ type GeometrySourceStage struct {
 
 	albedoMetallicTexture  render.Texture
 	normalRoughnessTexture render.Texture
+	pendingWidth           uint32
+	pendingHeight          uint32
+	pendingAlbedoMetallic  render.Texture
+	pendingNormalRoughness render.Texture
 }
 
 // AlbedoMetallicTexture returns the texture that contains the albedo
 // color in the RGB channels and the metallic factor in the A channel.
 func (s *GeometrySourceStage) AlbedoMetallicTexture() render.Texture {
+	if s.pendingAlbedoMetallic != nil {
+		return s.pendingAlbedoMetallic
+	}
 	return s.albedoMetallicTexture
 }
 
 // NormalRoughnessTexture returns the texture that contains the normal
 // vector in the RGB channels and the roughness factor in the A channel.
 func (s *GeometrySourceStage) NormalRoughnessTexture() render.Texture {
+	if s.pendingNormalRoughness != nil {
+		return s.pendingNormalRoughness
+	}
 	return s.normalRoughnessTexture
 }
 
@@ -42,15 +52,80 @@ func (s *GeometrySourceStage) Allocate() {
 
 func (s *GeometrySourceStage) Release() {
 	defer s.releaseTextures()
+	defer func() {
+		releaseResource(s.pendingAlbedoMetallic)
+		releaseResource(s.pendingNormalRoughness)
+	}()
 }
 
 func (s *GeometrySourceStage) PreRender(width, height uint32) {
-	if s.framebufferWidth != width || s.framebufferHeight != height {
-		s.framebufferWidth = width
-		s.framebufferHeight = height
-		s.releaseTextures()
-		s.allocateTextures()
+	// Resize candidates are prepared and committed by the renderer.
+}
+
+func (s *GeometrySourceStage) PrepareResize(width, height uint32) error {
+	if s.framebufferWidth == width && s.framebufferHeight == height &&
+		s.pendingAlbedoMetallic == nil && s.pendingNormalRoughness == nil {
+		return nil
 	}
+	albedoMetallicTexture := s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
+		Label:           "Geometry Source Albedo Texture",
+		GenerateMipmaps: false,
+		GammaCorrection: false,
+		Format:          render.DataFormatRGBA8,
+		MipmapLayers: []render.Mipmap2DLayer{
+			{
+				Width:  width,
+				Height: height,
+			},
+		},
+	})
+	if albedoMetallicTexture == nil {
+		return errResourceAllocationFailed
+	}
+	normalRoughnessTexture := s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
+		Label:           "Geometry Source Normal Texture",
+		GenerateMipmaps: false,
+		GammaCorrection: false,
+		Format:          render.DataFormatRGBA16F,
+		MipmapLayers: []render.Mipmap2DLayer{
+			{
+				Width:  width,
+				Height: height,
+			},
+		},
+	})
+	if normalRoughnessTexture == nil {
+		releaseResource(albedoMetallicTexture)
+		return errResourceAllocationFailed
+	}
+	releaseResource(s.pendingAlbedoMetallic)
+	releaseResource(s.pendingNormalRoughness)
+	s.pendingWidth = width
+	s.pendingHeight = height
+	s.pendingAlbedoMetallic = albedoMetallicTexture
+	s.pendingNormalRoughness = normalRoughnessTexture
+	return nil
+}
+
+func (s *GeometrySourceStage) CommitResize() {
+	if s.pendingAlbedoMetallic == nil || s.pendingNormalRoughness == nil {
+		return
+	}
+	releaseResource(s.albedoMetallicTexture)
+	releaseResource(s.normalRoughnessTexture)
+	s.albedoMetallicTexture = s.pendingAlbedoMetallic
+	s.normalRoughnessTexture = s.pendingNormalRoughness
+	s.framebufferWidth = s.pendingWidth
+	s.framebufferHeight = s.pendingHeight
+	s.pendingAlbedoMetallic = nil
+	s.pendingNormalRoughness = nil
+}
+
+func (s *GeometrySourceStage) AbortResize() {
+	releaseResource(s.pendingAlbedoMetallic)
+	releaseResource(s.pendingNormalRoughness)
+	s.pendingAlbedoMetallic = nil
+	s.pendingNormalRoughness = nil
 }
 
 func (s *GeometrySourceStage) Render(ctx StageContext) {
@@ -62,7 +137,7 @@ func (s *GeometrySourceStage) PostRender() {
 }
 
 func (s *GeometrySourceStage) allocateTextures() {
-	s.albedoMetallicTexture = s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
+	albedoMetallicTexture := s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
 		Label:           "Geometry Source Albedo Texture",
 		GenerateMipmaps: false,
 		GammaCorrection: false,
@@ -74,7 +149,10 @@ func (s *GeometrySourceStage) allocateTextures() {
 			},
 		},
 	})
-	s.normalRoughnessTexture = s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
+	if albedoMetallicTexture == nil {
+		panic(errResourceAllocationFailed)
+	}
+	normalRoughnessTexture := s.api.CreateColorTexture2D(render.ColorTexture2DInfo{
 		Label:           "Geometry Source Normal Texture",
 		GenerateMipmaps: false,
 		GammaCorrection: false,
@@ -86,9 +164,17 @@ func (s *GeometrySourceStage) allocateTextures() {
 			},
 		},
 	})
+	if normalRoughnessTexture == nil {
+		releaseResource(albedoMetallicTexture)
+		panic(errResourceAllocationFailed)
+	}
+	s.albedoMetallicTexture = albedoMetallicTexture
+	s.normalRoughnessTexture = normalRoughnessTexture
 }
 
 func (s *GeometrySourceStage) releaseTextures() {
-	defer s.albedoMetallicTexture.Release()
-	defer s.normalRoughnessTexture.Release()
+	releaseResource(s.albedoMetallicTexture)
+	releaseResource(s.normalRoughnessTexture)
+	s.albedoMetallicTexture = nil
+	s.normalRoughnessTexture = nil
 }
