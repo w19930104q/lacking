@@ -49,6 +49,13 @@ type SceneInfo struct {
 
 	// FixedTimestep determines the duration of a single fixed-step tick.
 	FixedTimestep opt.T[time.Duration]
+
+	// MaxFixedSteps limits how many fixed updates one frame may run while
+	// catching up after a stall. When left unspecified,
+	// [timestep.DefaultMaxCatchUpSteps] is used. An explicitly supplied
+	// zero (for example opt.V(0)) disables the step-count budget and leaves
+	// the segmenter's accumulated-time limit as the only bound.
+	MaxFixedSteps opt.T[int]
 }
 
 func newScene(engine *Engine, info SceneInfo) *Scene {
@@ -86,6 +93,7 @@ func newScene(engine *Engine, info SceneInfo) *Scene {
 	}
 
 	fixedTimestep := info.FixedTimestep.ValueOrDefault(16 * time.Millisecond)
+	maxFixedSteps := info.MaxFixedSteps.ValueOrDefault(timestep.DefaultMaxCatchUpSteps)
 
 	armatureBindingSet := hierarchy.NewBinding[AnimationSource](hierarchyScene, NewAnimationBindingSolver())
 	bodyBindingSet := hierarchy.NewBinding[physics.BodyID](hierarchyScene, NewBodyBindingSolver(physicsScene))
@@ -137,6 +145,7 @@ func newScene(engine *Engine, info SceneInfo) *Scene {
 	result.timeSegmenter.SetStepCallback(result.doStepUpdate)
 	result.timeSegmenter.SetFixedCallback(result.doFixedUpdate)
 	result.timeSegmenter.SetInterpCallback(result.doInterpolationUpdate)
+	result.timeSegmenter.SetMaxCatchUpSteps(maxFixedSteps)
 
 	return result
 }
@@ -214,6 +223,12 @@ func (s *Scene) ECS() *ecs.Scene {
 // Returns `nil` if this scene does not have Physics enabled.
 func (s *Scene) Physics() *physics.Scene {
 	return s.physicsScene
+}
+
+// TimeSegmenter returns the fixed-step segmenter used to partition frame
+// durations into fixed updates and interpolation remainders.
+func (s *Scene) TimeSegmenter() *timestep.Segmenter {
+	return s.timeSegmenter
 }
 
 // Graphics returns the Graphics sub-scene associated with the scene.

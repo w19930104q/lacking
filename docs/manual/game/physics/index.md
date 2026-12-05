@@ -50,6 +50,8 @@ scene.Update(16 * time.Millisecond)
 
 The impulse and nudge resolution assume a stable step size, so `Update` should always be called with the same, fixed duration. The `game/timestep` package provides a `Segmenter` that turns variable frame times into fixed ticks; `game.Scene` already uses one.
 
+The scene uses a 16ms fixed step by default and allows at most `timestep.DefaultMaxCatchUpSteps` (10) fixed updates per frame. A stalled frame is therefore split into whole fixed steps, while the time left after those steps is retained as the interpolation remainder. Use `SceneInfo.FixedTimestep` to change the step duration and `SceneInfo.MaxFixedSteps` to change the catch-up budget; set `MaxFixedSteps` explicitly to `opt.V(0)` to disable the step-count budget and keep only the segmenter's accumulated-time limit. Paused scenes and normal frame-rate intervals follow the same fixed-step path; the boundary only bounds how many catch-up ticks one frame may perform.
+
 Each step performs the following, in order:
 
 1. Evaluates all enabled accelerators and turns the accumulated acceleration into velocity.

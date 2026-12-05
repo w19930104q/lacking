@@ -2,6 +2,12 @@ package timestep
 
 import "time"
 
+// DefaultMaxCatchUpSteps is the default number of fixed steps that a game
+// scene allows one stalled frame to consume. At the default 16ms interval,
+// ten steps cover a 160ms frame (about 6fps), which gives enough headroom for
+// stalls in the low-teens FPS range while bounding a long loading hitch.
+const DefaultMaxCatchUpSteps = 10
+
 // NewSegmenter creates a new Segmenter that produces the specified
 // fixed-interval updates.
 func NewSegmenter(interval time.Duration) *Segmenter {
@@ -12,11 +18,12 @@ func NewSegmenter(interval time.Duration) *Segmenter {
 	}
 }
 
-// Segmenter is a mechanism to get reliable fixed-interval ticks, sincefor some
+// Segmenter is a mechanism to get reliable fixed-interval ticks, since for some
 // algorithms (like physics) having consistent intervals is a necessity.
 type Segmenter struct {
 	interval          time.Duration
 	accumulationLimit time.Duration
+	maxCatchUpSteps   int
 	accumulatedDelta  time.Duration
 
 	stepCallback   StepCallback
@@ -38,7 +45,44 @@ func (t *Segmenter) AccumulationLimit() time.Duration {
 // This is useful to avoid spiral of death scenarios when the application is
 // running too slow.
 func (t *Segmenter) SetAccumulationLimit(limit time.Duration) {
-	t.accumulationLimit = limit
+	t.accumulationLimit = max(0, limit)
+}
+
+// MaxCatchUpSteps returns the maximum number of fixed updates that one call
+// to Update may perform. A zero value disables the step-count budget; the
+// accumulation time limit still applies.
+func (t *Segmenter) MaxCatchUpSteps() int {
+	return t.maxCatchUpSteps
+}
+
+// SetMaxCatchUpSteps limits the number of fixed updates performed by a single
+// Update call. Negative values are treated as zero, which disables the
+// step-count budget.
+//
+// When the budget is reached, the sub-step phase (the remainder modulo the
+// fixed interval) is retained for interpolation. Whole steps beyond the
+// budget are discarded so that a sustained stall cannot create a catch-up
+// spiral.
+func (t *Segmenter) SetMaxCatchUpSteps(maxSteps int) {
+	t.maxCatchUpSteps = max(0, maxSteps)
+}
+
+// MaxSteps is an alias for [Segmenter.MaxCatchUpSteps].
+func (t *Segmenter) MaxSteps() int {
+	return t.MaxCatchUpSteps()
+}
+
+// SetMaxSteps is an alias for [Segmenter.SetMaxCatchUpSteps].
+func (t *Segmenter) SetMaxSteps(maxSteps int) {
+	t.SetMaxCatchUpSteps(maxSteps)
+}
+
+// Remainder returns the duration left after the whole fixed steps from the
+// most recent Update have been consumed. It is the sub-step phase used for
+// interpolation and is always shorter than the configured interval for a
+// valid positive interval.
+func (t *Segmenter) Remainder() time.Duration {
+	return t.accumulatedDelta
 }
 
 // StepCallback returns the callback that is called before fixed time steps are
@@ -75,18 +119,38 @@ func (t *Segmenter) SetInterpCallback(callback InterpolationCallback) {
 	t.interpCallback = callback
 }
 
-// Update should be called with the actual delta time elapsed. The callback
-// function will be called a number of times with fixed delta intervals.
+// Update should be called with the actual delta time elapsed. The fixed
+// callback is invoked once for every complete fixed interval contained in the
+// accumulated time. Any time shorter than one interval remains accumulated as
+// the interpolation remainder.
 func (t *Segmenter) Update(delta time.Duration) {
+	if t.interval <= 0 {
+		// A non-positive interval cannot define fixed ticks. Report a neutral
+		// interpolation phase instead of dividing by zero or looping forever.
+		if t.interpCallback != nil {
+			t.interpCallback(0)
+		}
+		return
+	}
+
 	t.accumulatedDelta += delta
 	t.accumulatedDelta = min(t.accumulatedDelta, t.accumulationLimit)
 
-	steps := t.accumulatedDelta.Seconds() / t.interval.Seconds()
+	stepCount := int(t.accumulatedDelta / t.interval)
+	if t.maxCatchUpSteps > 0 && stepCount > t.maxCatchUpSteps {
+		stepCount = t.maxCatchUpSteps
+		// Keep the fractional phase of the accumulated boundary. The extra
+		// whole ticks are the catch-up debt that exceeds this frame's budget.
+		t.accumulatedDelta = time.Duration(stepCount)*t.interval +
+			t.accumulatedDelta%t.interval
+	}
+
+	steps := float64(stepCount)
 	if t.stepCallback != nil {
 		t.stepCallback(steps)
 	}
 
-	for t.accumulatedDelta >= t.interval {
+	for range stepCount {
 		if t.fixedCallback != nil {
 			t.fixedCallback(t.interval)
 		}
@@ -94,7 +158,7 @@ func (t *Segmenter) Update(delta time.Duration) {
 	}
 
 	if t.interpCallback != nil {
-		fraction := t.accumulatedDelta.Seconds() / t.interval.Seconds()
+		fraction := float64(t.accumulatedDelta) / float64(t.interval)
 		t.interpCallback(fraction)
 	}
 }
