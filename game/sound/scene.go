@@ -285,6 +285,7 @@ func (s *Scene) Delete() {
 	}
 	for i := range s.musicTracks {
 		if track := &s.musicTracks[i]; track.isValid() {
+			track.playback.SetOnFinished(nil)
 			track.playback.Stop()
 			track.playback.Release()
 		}
@@ -330,6 +331,10 @@ func (s *Scene) updateListener() {
 // specified index and frees its slot.
 func (s *Scene) releaseMusicTrack(index int32) {
 	track := &s.musicTracks[index]
+	// Detach the completion callback before releasing the playback. A backend
+	// may already have queued a completion notification for this instance;
+	// the track identity and revision checks remain as the second guard.
+	track.playback.SetOnFinished(nil)
 	track.playback.Release()
 	*track = musicTrackState{
 		revision: track.revision + 1, // progress revision to invalid (even) value

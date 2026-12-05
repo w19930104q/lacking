@@ -292,6 +292,12 @@ func (v MusicView) resolve(id MusicTrackID, required bool) *musicTrackState {
 		}
 		return nil
 	}
+	if id.index < 0 || int(id.index) >= len(v.scene.musicTracks) {
+		if required {
+			panic("invalid music track ID")
+		}
+		return nil
+	}
 	track := &v.scene.musicTracks[id.index]
 	if track.revision != id.revision {
 		if required {
