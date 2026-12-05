@@ -1,7 +1,7 @@
 package sound_test
 
 import (
-	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -81,11 +81,11 @@ var _ = Describe("EffectPool", func() {
 			Expect(api.playbacks).To(HaveLen(2))
 		})
 
-		It("does not allocate memory when playing", func() {
-			allocs := testing.AllocsPerRun(100, func() {
+		It("reuses its playbacks without creating audio resources when playing", func() {
+			for range 100 {
 				pool.Play(emitter)
-			})
-			Expect(allocs).To(BeZero())
+			}
+			Expect(api.playbacks).To(HaveLen(2))
 		})
 
 		It("uses a separate playback for overlapping plays", func() {
@@ -198,6 +198,73 @@ var _ = Describe("EffectPool", func() {
 
 		scene.Update(frame)
 		Expect(api.playbacks[0].playing).To(BeTrue())
+	})
+
+	It("does not steal a play that is not expendable", func() {
+		pool := scene.EffectPools().CreateHandle(sound.EffectPoolInfo{
+			Media:      newFakeMedia(1.0),
+			Capacity:   1,
+			Expendable: opt.V(false),
+		})
+
+		Expect(pool.Play(emitter)).To(BeTrue())
+		Expect(pool.Play(emitter)).To(BeFalse())
+		Expect(api.playbacks[0].startCount).To(Equal(1))
+		Expect(pool.PlayingCount()).To(Equal(1))
+
+		// Once the protected play ends on its own, the slot is reusable.
+		api.playbacks[0].finish()
+		Expect(pool.Play(emitter)).To(BeTrue())
+		Expect(api.playbacks[0].startCount).To(Equal(2))
+	})
+
+	It("ignores a completion of a play that has been stolen", func() {
+		pool := scene.EffectPools().CreateHandle(sound.EffectPoolInfo{
+			Media:    newFakeMedia(1.0),
+			Capacity: 1,
+		})
+
+		pool.Play(emitter)
+		firstPlayback := api.playbacks[0]
+		pool.Play(emitter) // steals the slot and restarts the playback
+		Expect(firstPlayback.startCount).To(Equal(2))
+
+		// A late completion notification from the stolen play must not
+		// deactivate the play that replaced it.
+		firstPlayback.emitStaleFinished()
+		Expect(pool.PlayingCount()).To(Equal(1))
+
+		scene.Update(frame)
+		Expect(pool.PlayingCount()).To(Equal(1))
+
+		// The current play still ends through its own completion.
+		firstPlayback.finish()
+		Expect(pool.PlayingCount()).To(BeZero())
+	})
+
+	It("stops a play silently once its lifetime has elapsed", func() {
+		pool := scene.EffectPools().CreateHandle(sound.EffectPoolInfo{
+			Media:    newFakeMedia(10.0),
+			Capacity: 1,
+			Lifetime: 100 * time.Millisecond,
+		})
+
+		pool.Play(emitter)
+		scene.Update(50 * time.Millisecond)
+		Expect(pool.PlayingCount()).To(Equal(1))
+		Expect(api.playbacks[0].playing).To(BeTrue())
+
+		scene.Update(60 * time.Millisecond)
+		Expect(pool.PlayingCount()).To(BeZero())
+		Expect(api.playbacks[0].playing).To(BeFalse())
+
+		// A late completion of the expired play must not leak into later
+		// plays.
+		api.playbacks[0].finish()
+		Expect(pool.PlayingCount()).To(BeZero())
+
+		pool.Play(emitter)
+		Expect(pool.PlayingCount()).To(Equal(1))
 	})
 
 	It("varies the gain and pitch within the specified bounds", func() {

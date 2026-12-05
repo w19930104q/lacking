@@ -62,6 +62,9 @@ type Scene struct {
 	speedOfSound  float64
 	dopplerFactor float64
 
+	voiceBudget   int    // maximum simultaneous effect voices; 0 means unlimited
+	voiceSequence uint64 // increases with every started effect voice
+
 	musicQueue          []int32
 	musicFadingIndices  []int32
 	musicCurrentIndex   int32
@@ -233,6 +236,35 @@ func (s *Scene) SetDopplerFactor(factor float64) {
 	s.dopplerFactor = max(0.0, factor)
 }
 
+// VoiceBudget returns the maximum number of effect voices that may play
+// simultaneously, counting both individual effects (see [EffectView]) and
+// pooled effects (see [EffectPoolView]). A value of 0 means that the
+// number of voices is unlimited.
+//
+// Defaults to 0.
+func (s *Scene) VoiceBudget() int {
+	return s.voiceBudget
+}
+
+// SetVoiceBudget limits the number of effect voices that may play
+// simultaneously, counting both individual effects and pooled effects.
+// Music, speech and ambiences are not counted. A non-positive value
+// removes the limit.
+//
+// When a new effect voice would exceed the budget, the scene first stops
+// the voice that has been playing the longest among the ones marked as
+// expendable (see [EffectInfo.Expendable] and [EffectPoolInfo.Expendable]),
+// and reuses its slot. If no expendable voice exists, the new voice is
+// not started. Voices that are not expendable always live out their
+// media, or their lifetime when one is set.
+//
+// Shrinking the budget below the number of currently playing voices does
+// not stop anything on its own: the limit is applied when the next voice
+// is started.
+func (s *Scene) SetVoiceBudget(budget int) {
+	s.voiceBudget = max(0, budget)
+}
+
 // Update advances the scene by elapsedTime. It should be called once per
 // frame.
 //
@@ -243,8 +275,8 @@ func (s *Scene) SetDopplerFactor(factor float64) {
 func (s *Scene) Update(elapsedTime time.Duration) {
 	elapsedSeconds := elapsedTime.Seconds()
 	s.updateListener()
-	s.updateEffects()
-	s.updatePooledEffects()
+	s.updateEffects(elapsedSeconds)
+	s.updatePooledEffects(elapsedSeconds)
 	s.updateSpeech()
 	s.updateAmbiences(elapsedSeconds)
 	s.updateMusic(elapsedSeconds)
@@ -526,10 +558,18 @@ func (s *Scene) releaseEffect(index int32) {
 
 // updateEffects removes the effects that have finished playing, notifying
 // subscribers, and applies emitter and listener changes to the rest.
-func (s *Scene) updateEffects() {
+func (s *Scene) updateEffects(elapsedSeconds float64) {
 	for i := 0; i < len(s.effects); i++ {
 		effect := &s.effects[i]
 		if !effect.isValid() {
+			continue
+		}
+		effect.age += elapsedSeconds
+		if effect.lifetime > 0.0 && effect.age >= effect.lifetime {
+			// A lifetime expiry is silent, like an explicit Stop:
+			// effect-finished subscribers are not notified.
+			effect.playback.stop()
+			s.releaseEffect(int32(i))
 			continue
 		}
 		if !effect.finished {
@@ -560,11 +600,20 @@ func (s *Scene) stopEffectsOnEmitter(emitterID EmitterID) {
 
 // updatePooledEffects applies emitter and listener changes to the pooled
 // playbacks that are playing.
-func (s *Scene) updatePooledEffects() {
+func (s *Scene) updatePooledEffects(elapsedSeconds float64) {
 	for i := range s.effectPools {
 		pool := &s.effectPools[i]
 		for j := range pool.playbacks {
 			if pooled := &pool.playbacks[j]; pooled.active {
+				pooled.age += elapsedSeconds
+				if pool.lifetime > 0.0 && pooled.age >= pool.lifetime {
+					// A lifetime expiry is silent: pooled playbacks have
+					// no finished subscribers anyway.
+					pooled.generation++ // any pending completion is stale
+					pooled.playback.stop()
+					pooled.active = false
+					continue
+				}
 				s.syncPlayback(&pooled.playback)
 			}
 		}
@@ -762,4 +811,126 @@ func allocateSlot[T any](slots *[]T, freeIndices *ds.Stack[int32]) (int32, *T) {
 		index = freeIndices.Pop()
 	}
 	return index, &(*slots)[index]
+}
+
+// nextVoiceSequence returns a scene-wide ordering number for a newly
+// started effect voice. Lower numbers belong to older voices.
+func (s *Scene) nextVoiceSequence() uint64 {
+	s.voiceSequence++
+	return s.voiceSequence
+}
+
+// activeVoiceCount returns how many effect voices are currently playing,
+// counting both individual effects and pooled effects.
+func (s *Scene) activeVoiceCount() int {
+	count := 0
+	for i := range s.effects {
+		if s.effects[i].isValid() {
+			count++
+		}
+	}
+	for i := range s.effectPools {
+		pool := &s.effectPools[i]
+		for j := range pool.playbacks {
+			if pool.playbacks[j].active {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// canAccommodateVoice reports whether another effect voice may be started
+// without exceeding the scene-wide voice budget. A budget of 0 means
+// unlimited.
+func (s *Scene) canAccommodateVoice() bool {
+	return s.voiceBudget <= 0 || s.activeVoiceCount() < s.voiceBudget
+}
+
+// voiceRoomResult describes how a new effect voice can be accommodated
+// under the scene-wide voice budget.
+type voiceRoomResult uint8
+
+const (
+	// voiceRoomAvailable means the budget has free capacity; no existing
+	// voice was touched.
+	voiceRoomAvailable voiceRoomResult = iota
+
+	// voiceRoomReclaimed means an expendable voice outside the requesting
+	// pool was stopped to make room.
+	voiceRoomReclaimed
+
+	// voiceRoomStealInPool means no outside voice was reclaimable, but the
+	// requesting pool has an expendable playback it can steal itself.
+	voiceRoomStealInPool
+
+	// voiceRoomDenied means the budget is full and no expendable voice
+	// exists, so the new voice must not be started.
+	voiceRoomDenied
+)
+
+// makeRoomForVoice ensures that one more effect voice fits within the
+// scene-wide budget for a play that is reusing an inactive slot of
+// requestPool. A budget of 0 means unlimited. The oldest expendable voice
+// outside requestPool is reclaimed first; only when none exists is the
+// requesting pool told to steal one of its own playbacks. Voices that are
+// not expendable, including their lifetimes, are never touched.
+func (s *Scene) makeRoomForVoice(requestPool *effectPoolState) voiceRoomResult {
+	if s.canAccommodateVoice() {
+		return voiceRoomAvailable
+	}
+
+	oldestSequence := uint64(0)
+	oldestEffect := int32(nilIndex)
+	for i := range s.effects {
+		effect := &s.effects[i]
+		if effect.isValid() && effect.expendable &&
+			(oldestEffect == nilIndex || effect.sequence < oldestSequence) {
+			oldestEffect = int32(i)
+			oldestSequence = effect.sequence
+		}
+	}
+
+	var oldestPooled *pooledPlayback
+	for i := range s.effectPools {
+		pool := &s.effectPools[i]
+		if pool == requestPool {
+			continue
+		}
+		for j := range pool.playbacks {
+			pooled := &pool.playbacks[j]
+			if pooled.active && pooled.expendable &&
+				(oldestPooled == nil || pooled.sequence < oldestPooled.sequence) {
+				oldestPooled = pooled
+			}
+		}
+	}
+
+	switch {
+	case oldestEffect != nilIndex &&
+		(oldestPooled == nil || oldestSequence < oldestPooled.sequence):
+		// Reclaimed voices end silently, like an explicit Stop.
+		s.effects[oldestEffect].playback.stop()
+		s.releaseEffect(oldestEffect)
+		return voiceRoomReclaimed
+	case oldestPooled != nil:
+		oldestPooled.generation++ // any pending completion is stale
+		oldestPooled.playback.stop()
+		oldestPooled.active = false
+		return voiceRoomReclaimed
+	case requestPool != nil &&
+		requestPool.overflow == EffectPoolOverflowSteal &&
+		requestPool.oldestExpendablePlayback() != nil:
+		return voiceRoomStealInPool
+	default:
+		return voiceRoomDenied
+	}
+}
+
+// ensureVoiceCapacity reports whether an individual effect voice may be
+// started under the scene-wide voice budget, reclaiming the oldest
+// expendable voice when necessary. A budget of 0 means unlimited.
+func (s *Scene) ensureVoiceCapacity() bool {
+	result := s.makeRoomForVoice(nil)
+	return result == voiceRoomAvailable || result == voiceRoomReclaimed
 }

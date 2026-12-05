@@ -157,6 +157,10 @@ type fakePlayback struct {
 	rate       float32
 	gain       float32
 	onFinished func()
+	// finishedHistory holds every completion callback that was ever set,
+	// in order, so that a late notification of a previous play can be
+	// delivered to the exact callback that belonged to it.
+	finishedHistory []func()
 
 	position       sprec.Vec3
 	rotation       sprec.Quat
@@ -172,6 +176,17 @@ func (p *fakePlayback) finish() {
 	p.playing = false
 	if p.onFinished != nil {
 		p.onFinished()
+	}
+}
+
+// emitStaleFinished simulates a late completion notification from a
+// previous play of this playback arriving without the playback stopping,
+// as can happen when the event is delivered after the playback has been
+// restarted. It invokes the callback that belonged to the previous play,
+// not the one of the play that replaced it.
+func (p *fakePlayback) emitStaleFinished() {
+	if len(p.finishedHistory) >= 2 {
+		p.finishedHistory[len(p.finishedHistory)-2]()
 	}
 }
 
@@ -243,6 +258,7 @@ func (p *fakePlayback) HighPassFilter() audio.FrequencyFilter {
 
 func (p *fakePlayback) SetOnFinished(onFinished func()) {
 	p.onFinished = onFinished
+	p.finishedHistory = append(p.finishedHistory, onFinished)
 }
 
 func (p *fakePlayback) Release() {

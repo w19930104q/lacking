@@ -1,6 +1,8 @@
 package sound
 
 import (
+	"time"
+
 	"github.com/mokiat/gog/opt"
 	"github.com/mokiat/lacking/core/audio"
 )
@@ -44,6 +46,26 @@ type EffectInfo struct {
 	// Loop indicates whether the effect should repeat until it is stopped
 	// through [EffectView.Stop].
 	Loop bool
+
+	// Expendable indicates whether the effect may be reclaimed by the
+	// scene before it reaches its end when the scene-wide voice budget
+	// (see [Scene.VoiceBudget]) is exhausted. Reclamation stops the
+	// effect without notifying effect-finished subscribers, as if it had
+	// been stopped through [EffectView.Stop].
+	//
+	// Set this to false for sounds that must be heard in full, such as an
+	// important alert.
+	//
+	// Defaults to true.
+	Expendable opt.T[bool]
+
+	// Lifetime bounds how long the effect may be heard. Once it elapses,
+	// the effect is stopped silently during the next [Scene.Update],
+	// without notifying effect-finished subscribers, as if it had been
+	// stopped through [EffectView.Stop]. A non-positive value lets the
+	// effect play until its media ends (or until it is stopped when
+	// looping).
+	Lifetime time.Duration
 }
 
 // EffectView provides access to the individual sound effects that are
@@ -71,20 +93,30 @@ func (v EffectView) Bus() BusView {
 // that is not looping reaches its end, it is removed during the next
 // [Scene.Update] and its ID becomes invalid.
 //
+// When the scene-wide voice budget (see [Scene.VoiceBudget]) is exhausted
+// by playbacks that are not expendable, the effect cannot be started and
+// [NilEffectID] is returned.
+//
 // Each call allocates audio resources. Prefer an effect pool (see
 // [EffectPoolView]) for sounds that are played often.
 //
 // It panics if no media is specified, or if the emitter is neither
 // [NilEmitterID] nor a valid emitter.
 func (v EffectView) Play(info EffectInfo) EffectID {
+	if !v.scene.ensureVoiceCapacity() {
+		return NilEffectID
+	}
 	playback := v.scene.createPlayback(&v.scene.effectBus, info.Media, info.Emitter)
 	playback.gain = max(0.0, info.Gain.ValueOrDefault(1.0))
 	playback.pitch = info.Pitch.ValueOrDefault(1.0)
 
 	index, effect := allocateSlot(&v.scene.effects, v.scene.freeEffectIndices)
 	*effect = effectState{
-		revision: effect.revision + 1, // progress revision to valid (odd) value
-		playback: playback,
+		revision:   effect.revision + 1, // progress revision to valid (odd) value
+		playback:   playback,
+		expendable: info.Expendable.ValueOrDefault(true),
+		lifetime:   max(0.0, info.Lifetime.Seconds()),
+		sequence:   v.scene.nextVoiceSequence(),
 	}
 	id := EffectID{
 		index:    index,
@@ -92,9 +124,11 @@ func (v EffectView) Play(info EffectInfo) EffectID {
 	}
 
 	scene := v.scene
+	effectRevision := effect.revision
 	playback.setLooping(info.Loop)
 	playback.setOnFinished(func() {
-		if effect := scene.Effects().resolve(id, false); effect != nil {
+		if effect := scene.Effects().resolve(id, false); effect != nil &&
+			effect.revision == effectRevision {
 			effect.finished = true
 		}
 	})
@@ -275,9 +309,13 @@ func (h EffectHandle) SetPitch(pitch float64) {
 // effectState holds the internal state of a single playing effect, as
 // tracked by a [Scene].
 type effectState struct {
-	revision int32
-	playback playbackState
-	finished bool // set once the audio API reports that playback has ended
+	revision   int32
+	playback   playbackState
+	finished   bool    // set once the audio API reports that playback has ended
+	expendable bool    // whether the effect may be reclaimed for the voice budget
+	lifetime   float64 // in seconds; 0 means no limit
+	age        float64 // seconds since the effect started
+	sequence   uint64  // scene-wide ordering; lower means older
 }
 
 // isValid returns whether this state is currently backing a playing

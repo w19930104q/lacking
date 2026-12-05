@@ -1,6 +1,8 @@
 package sound_test
 
 import (
+	"time"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
@@ -74,6 +76,38 @@ var _ = Describe("Effect", func() {
 		Expect(func() {
 			effects.Play(sound.EffectInfo{Media: newFakeMedia(1.0), Emitter: emitter})
 		}).To(Panic())
+	})
+
+	It("stops silently once its lifetime has elapsed", func() {
+		id := effects.Play(sound.EffectInfo{
+			Media:    newFakeMedia(10.0),
+			Lifetime: 100 * time.Millisecond,
+		})
+		playback := api.lastPlayback()
+
+		scene.Update(50 * time.Millisecond)
+		Expect(effects.IsValid(id)).To(BeTrue())
+
+		scene.Update(60 * time.Millisecond)
+		Expect(effects.IsValid(id)).To(BeFalse())
+		Expect(playback.playing).To(BeFalse())
+		Expect(playback.released).To(BeTrue())
+		Expect(finished).To(BeEmpty())
+	})
+
+	It("does not report a completion that arrives after the lifetime", func() {
+		id := effects.Play(sound.EffectInfo{
+			Media:    newFakeMedia(10.0),
+			Lifetime: 50 * time.Millisecond,
+		})
+		playback := api.lastPlayback()
+
+		scene.Update(60 * time.Millisecond)
+		Expect(effects.IsValid(id)).To(BeFalse())
+
+		playback.finish()
+		scene.Update(frame)
+		Expect(finished).To(BeEmpty())
 	})
 
 	It("can have its gain and pitch changed while playing", func() {
